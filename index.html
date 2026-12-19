@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>30 kW Grid-Connected PV Station Telemetry</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <style>
+    :root { --bg:#070d19; --card:#0f172a; --border:#1e293b; --text:#f8fafc; --muted:#94a3b8; --amber:#f59e0b; --green:#10b981; --red:#ef4444; --sky:#38bdf8; }
+    * { box-sizing:border-box; }
+    body { margin:0; padding:20px; background:var(--bg); color:var(--text); font-family:system-ui,sans-serif; }
+    .wrap { max-width:1180px; margin:0 auto; }
+    .top { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; margin-bottom:16px; }
+    h1 { margin:0; font-size:1.45rem; color:var(--amber); }
+    .status { font-size:.9rem; color:var(--muted); }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; margin-bottom:16px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:16px; }
+    .lbl { font-size:.82rem; color:var(--muted); }
+    .val { font-size:1.5rem; font-weight:700; margin-top:6px; }
+    .btn { background:#1d4ed8; color:#fff; border:0; border-radius:10px; padding:10px 14px; cursor:pointer; font-weight:600; }
+    table { width:100%; border-collapse:collapse; font-size:.9rem; }
+    th,td { padding:8px; border-bottom:1px solid var(--border); text-align:left; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="top">
+      <div>
+        <h1>30 kW PV Station — Public Telemetry & AI Diagnostics</h1>
+        <div class="status" id="syncStatus">Connecting to Firebase Realtime Database...</div>
+      </div>
+      <button class="btn" onclick="exportCSV()">Export History CSV</button>
+    </div>
+
+    <div class="grid">
+      <div class="card"><div class="lbl">AC / DC Power</div><div class="val" style="color:var(--amber)" id="pwr">0.00 / 0.00 kW</div></div>
+      <div class="card"><div class="lbl">AC / DC Voltage</div><div class="val" style="color:var(--sky)" id="vlt">0.0 V / 0.0 V</div></div>
+      <div class="card"><div class="lbl">Today Yield / +7d Forecast</div><div class="val" style="color:var(--green)" id="yld">0.00 / 0.0 kWh</div></div>
+      <div class="card"><div class="lbl">Forecast (+5m / +1h)</div><div class="val" id="fc">0 / 0 W</div></div>
+      <div class="card"><div class="lbl">Irradiance / Wind</div><div class="val" id="wx">0 W/m2 | 0.0 m/s</div></div>
+      <div class="card"><div class="lbl">AI Fault Status</div><div class="val" id="flt">NORMAL (0%)</div></div>
+    </div>
+
+    <div class="card" style="margin-bottom:16px;">
+      <canvas id="pwrChart" height="95"></canvas>
+    </div>
+
+    <div class="card">
+      <div class="lbl" style="margin-bottom:8px;">Recent Fault Alerts (/alerts)</div>
+      <table>
+        <thead><tr><th>Code</th><th>Confidence</th><th>AC Power (W)</th><th>VDC (V)</th><th>VAC (V)</th></tr></thead>
+        <tbody id="alertsBody"><tr><td colspan="5">No alerts loaded yet.</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+    const DB_BASE = "https://pv-station-30kw-default-rtdb.europe-west1.firebasedatabase.app";
+    const FAULT_NAMES = ["NORMAL", "SOILING / SHADING", "DC STRING DROP", "INVERTER DERATING", "GRID ANOMALY"];
+    let historyRows = [];
+
+    const ctx = document.getElementById("pwrChart").getContext("2d");
+    const chart = new Chart(ctx, {
+      type: "line",
+      data: {
+        labels: [],
+        datasets: [
+          { label: "AC Power (kW)", data: [], borderColor: "#f59e0b", tension: 0.25 },
+          { label: "Forecast +5m (kW)", data: [], borderColor: "#10b981", tension: 0.25 }
+        ]
+      },
+      options: { responsive: true, scales: { y: { beginAtZero: true } } }
+    });
+
+    async function refreshDashboard() {
+      try {
+        const [liveRes, histRes, alertRes] = await Promise.all([
+          fetch(`${DB_BASE}/live.json`),
+          fetch(`${DB_BASE}/history.json?orderBy="$key"&limitToLast=30`),
+          fetch(`${DB_BASE}/alerts.json?orderBy="$key"&limitToLast=10`)
+        ]);
+
+        const live = await liveRes.json();
+        if (live) {
+          const pacKw = ((live.pacW || 0) / 1000).toFixed(2);
+          const pdcKw = ((live.pdcW || 0) / 1000).toFixed(2);
+          document.getElementById("pwr").textContent = `${pacKw} / ${pdcKw} kW`;
+          document.getElementById("vlt").textContent = `${(live.uacV || 0).toFixed(1)} V / ${(live.udcV || 0).toFixed(1)} V`;
+          document.getElementById("yld").textContent = `${(live.yDay || 0).toFixed(2)} / ${(live.predYield1w || 0).toFixed(1)} kWh`;
+          document.getElementById("fc").textContent = `${(live.predPac5m || 0).toFixed(0)} / ${(live.predPac1h || 0).toFixed(0)} W`;
+          document.getElementById("wx").textContent = `${(live.irradiance || 0).toFixed(0)} W/m2 | ${(live.windSpeed || 0).toFixed(1)} m/s`;
+
+          const code = Number(live.faultCode || 0);
+          const prob = Number(live.faultProb || 0);
+          const fltEl = document.getElementById("flt");
+          fltEl.textContent = `${FAULT_NAMES[code] || "ALERT"} (${prob.toFixed(0)}%)`;
+          fltEl.style.color = code > 0 ? "var(--red)" : "var(--green)";
+          document.getElementById("syncStatus").textContent = `Live Firebase Synced: ${new Date().toLocaleTimeString()}`;
+        }
+
+        const hist = await histRes.json();
+        if (hist && typeof hist === "object") {
+          historyRows = Object.values(hist);
+          chart.data.labels = historyRows.map((_, i) => `#${i + 1}`);
+          chart.data.datasets[0].data = historyRows.map(r => ((r.pacW || 0) / 1000).toFixed(2));
+          chart.data.datasets[1].data = historyRows.map(r => ((r.predPac5m || 0) / 1000).toFixed(2));
+          chart.update();
+        }
+
+        const alerts = await alertRes.json();
+        const body = document.getElementById("alertsBody");
+        if (alerts && typeof alerts === "object") {
+          const rows = Object.values(alerts).reverse();
+          body.innerHTML = rows.map(a => `
+            <tr>
+              <td>${a.faultCode ?? 0} — ${FAULT_NAMES[a.faultCode] || "ALERT"}</td>
+              <td>${Number(a.faultProb || 0).toFixed(1)}%</td>
+              <td>${Number(a.pacW || 0).toFixed(1)}</td>
+              <td>${Number(a.udcV || 0).toFixed(1)}</td>
+              <td>${Number(a.uacV || 0).toFixed(1)}</td>
+            </tr>
+          `).join("");
+        }
+      } catch (err) {
+        document.getElementById("syncStatus").textContent = `Sync error: ${err.message}`;
+      }
+    }
+
+    function exportCSV() {
+      if (!historyRows.length) return;
+      const headers = ["pacW", "pdcW", "predPac5m", "irradiance", "windSpeed", "faultCode"];
+      const lines = [
+        headers.join(","),
+        ...historyRows.map(r => headers.map(h => r[h] ?? "").join(","))
+      ];
+      const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "pv_30kw_history.csv";
+      a.click();
+    }
+
+    setInterval(refreshDashboard, 5000);
+    refreshDashboard();
+  </script>
+</body>
+</html>
